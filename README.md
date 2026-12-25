@@ -12,11 +12,16 @@ structured memory instead of re-learning and silently overwriting.
 - `demo.py` — worker writes a wrong deadline, critic corrects it at
   source, two workers disagree and get quarantined, a fresh agent
   queries instead of re-researching. Run: `python3 demo.py`
-- `meko_adapter.py` — seam to Meko MCP (`https://mcp.mekodata.ai/mcp`).
-  **Not live**: no account/key. ContextCon requires Meko as context
-  layer (30% of judging), so integration is mandatory before submit.
-- `tests/` — `python3 tests/test_shared_memory.py` (5 tests, stdlib only)
+- `meko_client.py` — real Meko Cloud MCP client (streamable HTTP
+  JSON-RPC, env key only). `meko_adapter.py` — governance-first
+  adapter executing on Meko across all judged context types when
+  `MEKO_API_KEY` is set; local-only and labelled as such without.
+- `demo_meko.py` — one script, local or live. `DEMO-SCRIPT.md`,
+  `MEKO-INTEGRATION.md` — research, go-live sequence, honest gaps.
+- `tests/` — 11 tests, stdlib only, fake Meko transport.
 
-Status Dec 23 2026: spike only. Nothing registered/submitted/posted.
+Status Dec 24 2026: integration code ready + tested; NOT live
+(no account/key yet — approval gate). Kill: Meko not live by
+Jan 14, 2027 -> drop. Nothing registered/submitted/posted.
 AI assistance disclosure: built by AI agents under human direction;
 human approves idea, accounts, repo publication, and final submission.
