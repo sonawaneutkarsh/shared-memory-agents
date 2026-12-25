@@ -191,7 +191,10 @@ def test_kb_upload_posts_bytes():
 
     orig = a.client.call_tool
     a.client.call_tool = lambda name, args=None: (
-        {"upload_url": "https://example.invalid/up"}
+        {"upload_url": "https://bucket.s3.amazonaws.com/up"
+                       "?X-Amz-Signature=sekret",
+         "fields": {"policy": "sekret"}, "key": "k1",
+         "datapack_id": "dp-1"}
         if name == "knowledgebase_upload_document" else orig(name, args))
     real = requests.post
     requests.post = lambda url, data=None, files=None, timeout=None: (
@@ -204,6 +207,182 @@ def test_kb_upload_posts_bytes():
     assert seen["method"] == "POST" and seen["timeout"] == 20
     assert seen["files"] == {"file": ("x.md", b"hello")}
     assert out["upload_status"] == 200
+    assert "sekret" not in json.dumps(out)  # presigned never returned
+    assert set(out) <= {"datapack_id", "key", "already_uploaded",
+                        "upload_status"}
+
+
+def test_private_fact_never_syncs_and_worker_cannot_promote():
+    a, t = live_adapter()
+    before = len(t.calls)
+    r = a.memory_add(key="secret.note", value="private-value-123",
+                     author="w", role="worker", visibility="private")
+    assert r["result"] == "stored" and r["meko"] is None
+    assert len(t.calls) == before  # zero cloud calls for private fact
+    # Worker self-asserting verified: stripped, no promotion.
+    r = a.memory_add(key="d", value="Jan 11", author="w", role="worker",
+                     verified=True)
+    tools = [p["params"]["name"] for _, p in t.calls
+             if p["method"] == "tools/call"]
+    assert "memory_promote" not in tools
+    assert "meko_promoted" not in r
+    meta = json.loads([p["params"]["arguments"]["metadata"]
+                       for _, p in t.calls if p["method"] == "tools/call"
+                       and p["params"]["name"] == "memory_add"][-1])
+    assert meta["verified"] is False
+
+
+def test_cloud_search_filtered_vs_quarantine_and_visibility():
+    a, t = live_adapter()
+    a.memory_add(key="price", value="EUR-100", author="w1", role="worker",
+                 confidence=0.9)
+    a.memory_add(key="price", value="USD-999", author="w2", role="worker",
+                 confidence=0.85)  # contested challenger, quarantined
+    a.memory_add(key="note", value="private-value-123", author="h",
+                 role="human", visibility="private")
+    cloud = {"results": [
+        {"text": "[price] EUR-100 (author=w1)",
+         "metadata": json.dumps({"key": "price",
+                                 "visibility": "shared"})},
+        {"text": "[price] USD-999 (author=w2)",
+         "metadata": json.dumps({"key": "price",
+                                 "visibility": "shared"})},
+        {"text": "[note] private-value-123",
+         "metadata": json.dumps({"key": "note",
+                                 "visibility": "private"})},
+        {"text": "stale copy mentioning private-value-123"},
+        {"text": "[deadline] Jan 11",
+         "metadata": json.dumps({"key": "deadline",
+                                 "visibility": "shared"})},
+    ]}
+    orig = a.client.call_tool
+    a.client.call_tool = lambda name, args=None: (
+        cloud if name == "context_search" else orig(name, args))
+    out = a.context_search("price", requester_role="worker")
+    texts = [e["text"] for e in out["meko"]["results"]]
+    assert texts == ["[price] EUR-100 (author=w1)",
+                     "[deadline] Jan 11"]
+
+
+def test_endpoint_https_host_allowlist():
+    for bad in ("http://mcp.mekodata.ai/mcp",
+                "https://evil.example.com/mcp",
+                "https://mcp.mekodata.ai.evil.com/mcp",
+                "https://user:pass@mcp.mekodata.ai/mcp"):
+        try:
+            MekoClient(api_key="k", url=bad, transport=lambda *a: None)
+            assert False, bad
+        except ValueError:
+            pass
+    MekoClient(api_key="k", url="https://mcp.mekodata.ai/mcp",
+               transport=lambda *a: None)
+    MekoClient(api_key="", url="http://localhost:8080/mcp",
+               transport=lambda *a: None)
+
+
+def test_errors_and_returns_redacted():
+    def boom(url, headers, payload):
+        return 401, {}, ("bad Bearer mko_tkn_secret123 "
+                         "https://x.s3.amazonaws.com/k"
+                         "?X-Amz-Signature=sekret&token=abc")
+    c = MekoClient(api_key="k", transport=boom)
+    try:
+        c.initialize()
+        assert False
+    except MekoError as e:
+        assert "secret123" not in str(e) and "sekret" not in str(e)
+        assert "token=abc" not in str(e)
+
+
+def test_kb_all_branches_allowlisted():
+    a, t = live_adapter()
+    orig = a.client.call_tool
+    secret_req = {"upload_url": "https://bucket.s3.amazonaws.com/up"
+                                "?X-Amz-Signature=sekret",
+                  "fields": {"policy": "sekret"}, "key": "k1",
+                  "datapack_id": "dp-1", "already_uploaded": True}
+    a.client.call_tool = lambda name, args=None: (
+        secret_req if name == "knowledgebase_upload_document"
+        else orig(name, args))
+    out = a.knowledge_upload("x.md", b"hi")
+    assert out == {"datapack_id": "dp-1", "key": "k1",
+                   "already_uploaded": True}
+    # No-URL branch and disallowed-host branch leak nothing either.
+    for req in ({"fields": {"policy": "sekret"}, "key": "k2"},
+                {"upload_url": "https://evil.example.com/up?sig=sekret",
+                 "fields": {"policy": "sekret"}, "key": "k3"}):
+        a.client.call_tool = lambda name, args=None, req=req: (
+            req if name == "knowledgebase_upload_document"
+            else orig(name, args))
+        out = a.knowledge_upload("x.md", b"hi")
+        assert "sekret" not in json.dumps(out)
+        assert "upload_url" not in out and "fields" not in out
+
+
+def test_transport_buffers_complete_json_and_reraises_stream_errors():
+    import requests
+    from meko_client import _requests_transport
+
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        def __init__(self, lines, fail=False):
+            self._lines, self._fail = lines, fail
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_lines(self, decode_unicode=True):
+            yield from self._lines
+            if self._fail:
+                raise requests.exceptions.ChunkedEncodingError("cut")
+
+    real = requests.post
+    try:
+        # Pretty JSON across lines: buffer until complete, don't
+        # break on the first "{" line.
+        requests.post = lambda *a, **k: FakeResp(
+            ['{"jsonrpc": "2.0",', ' "id": 1, "result": {}}'])
+        status, _, body = _requests_transport("u", {}, {"id": 1})
+        assert json.loads(body)["id"] == 1
+        # Stream dies mid-message: error propagates, no partial body.
+        requests.post = lambda *a, **k: FakeResp(
+            ['data: {"id": 2, "result":'], fail=True)
+        try:
+            _requests_transport("u", {}, {"id": 1})
+            assert False
+        except requests.exceptions.ChunkedEncodingError:
+            pass
+    finally:
+        requests.post = real
+
+
+def test_network_errors_retry_idempotent_tool_single_attempt():
+    import requests
+    calls = {"init": 0, "tool": 0}
+
+    def flaky(url, headers, payload):
+        if payload["method"] == "initialize":
+            calls["init"] += 1
+            if calls["init"] == 1:
+                raise requests.exceptions.ConnectionError("down")
+        if payload["method"] == "notifications/initialized":
+            return 202, {}, ""
+        if payload["method"] == "tools/call":
+            calls["tool"] += 1
+            raise requests.exceptions.Timeout("ambiguous write")
+        msg = {"jsonrpc": "2.0", "id": payload.get("id"), "result": {}}
+        return 200, {}, json.dumps(msg)
+
+    c = MekoClient(api_key="k", transport=flaky)
+    c.initialize()  # requests ConnectionError retried (idempotent)
+    assert calls["init"] == 2
+    try:
+        c.call_tool("memory_add", {"text": "x"})
+        assert False
+    except requests.exceptions.Timeout:
+        pass
+    assert calls["tool"] == 1  # exactly one attempt for a tool write
 
 
 if __name__ == "__main__":

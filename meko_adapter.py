@@ -19,14 +19,30 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
+import urllib.parse
 
-from meko_client import MekoClient
+from meko_client import MekoClient, redact_obj, redact_text
 from shared_memory import SharedMemory
 
 # Memories are bucketed by exact agent_id in Meko; a shared team id
 # lets cortex search surface worker/critic writes. Author stays in
 # metadata/text for provenance.
 TEAM_AGENT_ID = "supervisor-team"
+
+# Only these roles may assert "verified" or trigger the one-way
+# memory_promote into shared knowledge. A worker marking its own
+# fact verified must not self-promote it.
+PROMOTE_ROLES = {"critic", "human"}
+
+# Presigned KB uploads: POST file bytes only to known object-storage
+# hosts over HTTPS, never to an arbitrary URL a response hands back.
+UPLOAD_HOST_SUFFIXES = (".amazonaws.com", ".googleapis.com",
+                        ".mekodata.ai", ".cloudflarestorage.com",
+                        ".blob.core.windows.net")
+# The only KB response fields ever returned to callers/logs. Anything
+# else (upload_url, fields, signatures) is dropped, in every branch.
+KB_RETURN_FIELDS = ("datapack_id", "key", "already_uploaded")
 
 
 class MekoAdapter:
@@ -74,18 +90,27 @@ class MekoAdapter:
     def memory_add(self, *, key, value, author, role, source="",
                    confidence=0.8, visibility="shared", verified=False):
         """Governance first: only accepted facts reach Meko. Contested /
-        rejected facts stay local-quarantined (that is the point)."""
+        rejected facts stay local-quarantined (that is the point).
+        Private facts never sync to cloud at all, and only critic/human
+        may assert verified (promotion is one-way in Meko)."""
+        verified = bool(verified) and role in PROMOTE_ROLES
         verdict = self.local.memory_add(
             key=key, value=value, author=author, role=role, source=source,
             confidence=confidence, visibility=visibility,
             verified=verified)
         verdict["meko"] = None
+        if visibility == "private":
+            verdict["meko_note"] = "private fact: local only, no cloud sync"
+            return verdict
         if not self.live or verdict["result"] not in (
                 "stored", "superseded"):
             return verdict
         self.ensure_conversation()
+        # Allowlisted metadata only; source is redacted so a signed
+        # URL or token pasted as a "source" cannot ride into cloud.
+        safe_source = redact_text(source)
         text = (f"[{key}] {value} (author={author}, role={role}, "
-                f"source={source or 'unsourced'}, "
+                f"source={safe_source or 'unsourced'}, "
                 f"confidence={confidence}, verified={verified}, "
                 f"visibility={visibility}, version={verdict['version']})")
         stored = self.client.call_tool("memory_add", {
@@ -93,9 +118,9 @@ class MekoAdapter:
             # Live schema: metadata is a JSON string, not an object.
             "metadata": json.dumps(
                 {"key": key, "author": author, "role": role,
-                 "source": source, "confidence": confidence,
+                 "source": safe_source, "confidence": confidence,
                  "verified": verified, "visibility": visibility})})
-        verdict["meko"] = stored
+        verdict["meko"] = redact_obj(stored)
         # Learning layer: critic/human-verified shared facts get promoted
         # into datapack shared knowledge. One-way in Meko, so gate hard.
         mem_id = None
@@ -103,11 +128,77 @@ class MekoAdapter:
             mem_id = stored.get("id") or stored.get("memory_id")
             if not mem_id and stored.get("results"):
                 mem_id = stored["results"][0].get("id")
-        if verified and visibility == "shared" and mem_id:
-            verdict["meko_promoted"] = self.client.call_tool(
+        if (verified and role in PROMOTE_ROLES
+                and visibility == "shared" and mem_id):
+            verdict["meko_promoted"] = redact_obj(self.client.call_tool(
                 "memory_promote",
-                {"memory_ids": [mem_id], "agent_id": TEAM_AGENT_ID})
+                {"memory_ids": [mem_id], "agent_id": TEAM_AGENT_ID}))
         return verdict
+
+    def _cloud_entry_blocked(self, entry):
+        """True if a cloud search hit must not be shown: it matches a
+        private fact (never should have synced), a contested/quarantined
+        challenger, or a superseded value. Local governance is the
+        authority; cloud is only a mirror and may hold stale copies."""
+        if isinstance(entry, str):
+            text, meta, value = entry, {}, None
+        elif isinstance(entry, dict):
+            meta = entry.get("metadata") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except ValueError:
+                    meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            text = " ".join(str(entry.get(k, "")) for k in
+                            ("text", "content", "value", "memory"))
+            value = entry.get("value")
+        else:
+            return False
+        if meta.get("visibility") == "private":
+            return True
+        if meta.get("status") in ("contested", "superseded"):
+            return True
+        key = meta.get("key")
+        if not key:
+            m = re.match(r"\s*\[([^\]]+)\]", text)
+            key = m.group(1) if m else None
+        for f in self.local.facts:
+            private = f.visibility == "private"
+            stale = f.status in ("contested", "superseded")
+            if not (private or stale):
+                continue
+            if private and f.status == "active" and key == f.key:
+                return True
+            if value is not None and str(value) == f.value:
+                return True
+            if len(f.value) >= 4 and f.value in text:
+                return True
+        return False
+
+    def _filter_cloud_search(self, result):
+        """Drop blocked entries anywhere in the cloud result shape
+        (results/memories/items lists, or a bare list), then redact."""
+        if isinstance(result, list):
+            return [self._filter_cloud_search(e) for e in result
+                    if not self._cloud_entry_blocked(e)]
+        if isinstance(result, dict):
+            if self._cloud_entry_blocked(result) and (
+                    "text" in result or "value" in result
+                    or "content" in result):
+                return None
+            out = {}
+            for k, v in result.items():
+                if isinstance(v, list):
+                    out[k] = [self._filter_cloud_search(e) for e in v
+                              if not self._cloud_entry_blocked(e)]
+                elif isinstance(v, dict):
+                    out[k] = self._filter_cloud_search(v)
+                else:
+                    out[k] = v
+            return redact_obj(out)
+        return redact_obj(result)
 
     def context_search(self, query, *, token_budget=400,
                        requester_role="worker", agent_id=TEAM_AGENT_ID):
@@ -118,8 +209,11 @@ class MekoAdapter:
             local["meko"] = None
             return local
         self.ensure_conversation()
-        local["meko"] = self.client.call_tool("context_search", {
+        cloud = self.client.call_tool("context_search", {
             "query": query, "agent_id": agent_id, "limit": 10})
+        # Cloud hits pass the same quarantine/visibility governance
+        # as local ones before any requester sees them.
+        local["meko"] = self._filter_cloud_search(cloud)
         return local
 
     # ---- conversations + decision traces -----------------------------
@@ -135,7 +229,7 @@ class MekoAdapter:
                                  or made.get("conversation_id")
                                  or (made.get("conversation") or {}).get("id"))
         self.client.conversation_id = self._conversation_id
-        return made
+        return redact_obj(made)
 
     def trace_add(self, agent, action, reason, facts_used, tokens_in=0):
         local = self.local.trace_add(agent, action, reason, facts_used,
@@ -157,7 +251,8 @@ class MekoAdapter:
                 "conversation_id": self._conversation_id,
                 "name": action[:80], "input_tokens": tokens_in,
                 "total_tokens": tokens_in})
-        return {**local, "meko": turn, "meko_usage": usage}
+        return {**local, "meko": redact_obj(turn),
+                "meko_usage": redact_obj(usage)}
 
     def explain(self, action_substring):
         return self.local.explain(action_substring)
@@ -174,12 +269,21 @@ class MekoAdapter:
             "content_hash": hashlib.sha256(content).hexdigest(),
             "content_head_base64": base64.b64encode(
                 content[:3072]).decode()})
+        # Allowlisted metadata only, in EVERY branch: presigned URL,
+        # form fields and signatures never reach callers/logs/demos.
+        safe = {k: redact_obj(req.get(k)) for k in KB_RETURN_FIELDS}
         if req.get("already_uploaded"):
-            return req
+            return safe
         url = req.get("upload_url") or req.get("url")
         if not url:
-            return {"meko": req, "note": "no upload_url in response; "
-                                         "inspect before retrying"}
+            return {**safe, "note": "no upload_url in response; "
+                                     "inspect before retrying"}
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "https" or not host.endswith(
+                UPLOAD_HOST_SUFFIXES):
+            return {**safe, "note": "upload_url host not allowlisted; "
+                                     "refusing to POST file bytes"}
         # Server instructions: POST the bytes to the presigned URL.
         # requests, not urllib: urllib timed out on this host live.
         import requests
@@ -187,11 +291,7 @@ class MekoAdapter:
         resp = requests.post(
             url, data=req.get("fields") or {},
             files={"file": (filename, content)}, timeout=20)
-        # Never surface presigned fields/signature in logs or demos.
-        return {"datapack_id": req.get("datapack_id"),
-                "key": req.get("key"),
-                "already_uploaded": req.get("already_uploaded"),
-                "upload_status": resp.status_code}
+        return {**safe, "upload_status": resp.status_code}
 
     def artifact_put(self, name, content, author):
         local = self.local.artifact_put(name, content, author)
@@ -203,7 +303,7 @@ class MekoAdapter:
             "filename": name,
             "content_base64": base64.b64encode(raw).decode(),
             "content_type": "text/markdown", "agent_id": TEAM_AGENT_ID})
-        return {**local, "meko": stored}
+        return {**local, "meko": redact_obj(stored)}
 
     def dump(self):
         return self.local.dump()

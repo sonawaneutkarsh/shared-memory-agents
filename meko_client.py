@@ -19,12 +19,75 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_URL = "https://mcp.mekodata.ai/mcp"
 PROTOCOL_VERSION = "2025-03-26"
+
+# The API key is sent as a Bearer header to this endpoint, so an
+# env/argument override must never be able to redirect it elsewhere.
+ALLOWED_HOSTS = {"mcp.mekodata.ai"}
+ALLOWED_HOST_SUFFIXES = (".mekodata.ai",)
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def validate_endpoint(url):
+    """HTTPS + host allowlist (http only for loopback local Meko)."""
+    parts = urllib.parse.urlsplit(url or "")
+    host = (parts.hostname or "").lower()
+    if parts.username or parts.password:
+        raise ValueError("Meko endpoint must not contain credentials")
+    if host in LOCAL_HOSTS:
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("Meko local endpoint must be http(s)")
+        return url
+    if parts.scheme != "https":
+        raise ValueError("Meko endpoint must be https")
+    if host not in ALLOWED_HOSTS and not host.endswith(
+            ALLOWED_HOST_SUFFIXES):
+        raise ValueError(f"Meko endpoint host not allowed: {host!r}")
+    return url
+
+
+_SENSITIVE_KEY = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?key|secret|token|password|signature|"
+    r"authorization|upload_url|presigned|fields|credential)")
+# Query params that carry presigned-URL signatures.
+_SIGNED_PARAM = re.compile(
+    r"(?i)(x-amz-[^=&\s\"']+|awsaccesskeyid|signature|sig|token|"
+    r"access_token|api[_-]?key)=[^&\s\"']+")
+
+
+def redact_text(text):
+    """Strip bearer/API keys and signed-URL material from any string
+    that may reach an error message, log, or demo return value."""
+    text = str(text)
+    text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._\-]+", "Bearer [redacted]",
+                  text)
+    text = re.sub(r"\bmko_[A-Za-z0-9._\-]+", "[redacted]", text)
+    text = _SIGNED_PARAM.sub(lambda m: m.group(0).split("=")[0]
+                             + "=[redacted]", text)
+    text = re.sub(
+        r'(?i)("(?:api[_-]?key|secret|token|password|signature|'
+        r'upload_url|authorization)"\s*:\s*")[^"]*(")',
+        r"\1[redacted]\2", text)
+    return text
+
+
+def redact_obj(obj):
+    """Deep-redact sensitive keys/values in a server return value."""
+    if isinstance(obj, dict):
+        return {k: ("[redacted]" if _SENSITIVE_KEY.search(str(k))
+                    else redact_obj(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(v) for v in obj]
+    if isinstance(obj, str):
+        return redact_text(obj)
+    return obj
 
 
 class MekoError(RuntimeError):
@@ -42,6 +105,7 @@ def _read_response_body(resp, payload):
     to timeout or raises IncompleteRead. Partial bytes are usable."""
     want_id = payload.get("id")
     chunks = []
+    buffered = ""  # accumulates a multi-line plain-JSON body
     try:
         while True:
             line = resp.readline()
@@ -58,16 +122,34 @@ def _read_response_body(resp, payload):
                         continue
                     if want_id is None or msg.get("id") == want_id:
                         break
-            elif text.startswith("{"):
-                try:
-                    json.loads(text)
-                    break
-                except ValueError:
-                    continue
+            elif text:
+                # Plain JSON may span lines: buffer until it parses
+                # as one complete document, never break on line 1.
+                buffered += text
+                if buffered.startswith("{"):
+                    try:
+                        json.loads(buffered)
+                        break
+                    except ValueError:
+                        continue
     except http.client.IncompleteRead as e:
         if e.partial:
             chunks.append(e.partial)
+        body = b"".join(chunks).decode(errors="replace")
+        if _complete_message(body, want_id):
+            return body
+        raise  # truncated stream: surface it, don't fake a body
     return b"".join(chunks).decode(errors="replace")
+
+
+def _complete_message(body, want_id):
+    """True if body already holds the complete JSON-RPC message."""
+    try:
+        msg = _parse_body(body)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(msg, dict) and (
+        want_id is None or msg.get("id") == want_id)
 
 
 def _requests_transport(url, headers, payload):
@@ -78,28 +160,34 @@ def _requests_transport(url, headers, payload):
     import requests
     want_id = payload.get("id")
     lines = []
+    buffered = ""  # accumulates a multi-line plain-JSON body
     with requests.post(url, json=payload, headers=headers,
                        timeout=TIMEOUT, stream=True) as resp:
-        try:
-            for line in resp.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
-                lines.append(line)
-                text = line.strip()
-                if text.startswith("data:"):
-                    chunk = text[5:].strip()
-                    if chunk and chunk != "[DONE]":
-                        try:
-                            msg = json.loads(chunk)
-                        except ValueError:
-                            continue
-                        if want_id is None or msg.get("id") == want_id:
-                            break
-                elif text.startswith("{"):
-                    break
-        except Exception:
-            if not lines:
-                raise
+        # A stream error before the complete message arrives must
+        # propagate (caller retries idempotent methods only); never
+        # return a partial body as if it were the response.
+        for line in resp.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            lines.append(line)
+            text = line.strip()
+            if text.startswith("data:"):
+                chunk = text[5:].strip()
+                if chunk and chunk != "[DONE]":
+                    try:
+                        msg = json.loads(chunk)
+                    except ValueError:
+                        continue
+                    if want_id is None or msg.get("id") == want_id:
+                        break
+            elif text:
+                buffered += text
+                if buffered.startswith("{"):
+                    try:
+                        json.loads(buffered)
+                        break
+                    except ValueError:
+                        continue  # keep buffering until complete
         return resp.status_code, dict(resp.headers), "\n".join(lines)
 
 
@@ -140,15 +228,36 @@ def _parse_body(body: str):
         if line.startswith("data:"):
             chunk = line[5:].strip()
             if chunk and chunk != "[DONE]":
-                last = json.loads(chunk)
+                try:
+                    last = json.loads(chunk)
+                except ValueError:
+                    continue  # incomplete event; completeness checked
+                    # by caller via _complete_message / empty result
     return last
+
+
+def _network_errors():
+    """Exception types that mean 'no trustworthy response arrived'.
+    requests' ConnectionError/Timeout do NOT subclass the builtins,
+    so they must be named explicitly or idempotent retries miss them."""
+    errs = [TimeoutError, ConnectionError, OSError,
+            urllib.error.URLError, http.client.HTTPException]
+    try:
+        import requests
+        errs += [requests.exceptions.ConnectionError,
+                 requests.exceptions.Timeout,
+                 requests.exceptions.ChunkedEncodingError]
+    except ImportError:
+        pass
+    return tuple(errs)
 
 
 class MekoClient:
     def __init__(self, api_key=None, url=None, datapack_id=None,
                  transport=None):
         self.api_key = api_key or os.environ.get("MEKO_API_KEY", "")
-        self.url = url or os.environ.get("MEKO_MCP_URL", DEFAULT_URL)
+        self.url = validate_endpoint(
+            url or os.environ.get("MEKO_MCP_URL", DEFAULT_URL))
         self.datapack_id = datapack_id or os.environ.get(
             "MEKO_DATAPACK_ID", "")
         self.transport = transport or _default_transport
@@ -191,8 +300,9 @@ class MekoClient:
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 break
-            except (TimeoutError, urllib.error.URLError,
-                    http.client.IncompleteRead, ConnectionError):
+            except _network_errors():
+                # Idempotent methods retry; tools/call gets exactly
+                # one attempt (attempts == 1) and the error surfaces.
                 if attempt == attempts - 1:
                     raise
                 time.sleep(0.5 * (attempt + 1))
@@ -201,14 +311,20 @@ class MekoClient:
         if sid:
             self.session_id = sid
         if status >= 400:
-            raise MekoError(f"Meko HTTP {status} on {method}: {body[:300]}")
+            raise MekoError(redact_text(
+                f"Meko HTTP {status} on {method}: {body[:300]}"))
         if notify:
             return None
-        msg = _parse_body(body)
+        try:
+            msg = _parse_body(body)
+        except ValueError:
+            raise MekoError(
+                f"incomplete Meko response on {method}") from None
         if msg is None:
             raise MekoError(f"empty Meko response on {method}")
         if "error" in msg:
-            raise MekoError(f"Meko error on {method}: {msg['error']}")
+            raise MekoError(redact_text(
+                f"Meko error on {method}: {msg['error']}"))
         return msg.get("result", {})
 
     def initialize(self):
@@ -239,7 +355,8 @@ class MekoClient:
         result = self._rpc("tools/call",
                            {"name": name, "arguments": args})
         if result.get("isError"):
-            raise MekoError(f"Meko tool {name} error: {result}")
+            raise MekoError(redact_text(
+                f"Meko tool {name} error: {result}"))
         # MCP tools return content blocks; Meko payloads are JSON text.
         for block in result.get("content", []):
             if block.get("type") == "text":
